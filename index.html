@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#FAFBFD" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#12161F" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#F2F5F1" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#161B18" media="(prefers-color-scheme: dark)">
   <title>Grade Calculator</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -13,26 +13,32 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <header class="app-header">
-    <div class="wrap header-row">
-      <h1>Grade Calculator</h1>
-      <div class="header-actions">
-        <button type="button" class="link-btn" data-action="export">Export</button>
-        <button type="button" class="link-btn" data-action="import">Import</button>
-        <input type="file" id="import-file" accept="application/json,.json" hidden>
-      </div>
-    </div>
-    <div class="wrap tabs-bar">
-      <nav class="tabs" role="tablist" aria-label="Courses" id="tabs"></nav>
-      <button type="button" class="add-tab" data-course-action="open" title="Add a course, or hide or delete courses">+ Course</button>
-    </div>
+  <header class="wrap app-title">
+    <h1>Grade Calculator</h1>
   </header>
+
+  <div class="tabs-bar" id="tabs-bar">
+    <div class="wrap tabs-row">
+      <nav class="tabs" role="tablist" aria-label="Courses" id="tabs"></nav>
+      <button type="button" class="courses-btn" data-course-action="open" aria-label="Add, hide or delete courses" title="Add, hide or delete courses">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <span>Courses</span>
+      </button>
+    </div>
+  </div>
 
   <main class="wrap" id="panels"></main>
 
   <footer class="wrap app-footer">
-    <p>Your marks are saved on this device only. Export a backup to move them to another phone or computer.</p>
+    <p>Your marks are saved on this device only. Back them up to move them to another phone or computer.</p>
+    <div class="footer-actions">
+      <button type="button" class="plain-btn" data-action="export">Export backup</button>
+      <button type="button" class="plain-btn" data-action="import">Import backup</button>
+      <input type="file" id="import-file" accept="application/json,.json" hidden>
+    </div>
   </footer>
+
+  <button type="button" class="mini-bar" id="mini-bar" hidden aria-label="Show my course mark"></button>
 
   <dialog class="course-dialog" id="courses-dialog" aria-labelledby="courses-title">
     <div class="dialog-inner">

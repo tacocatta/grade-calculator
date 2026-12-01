@@ -7,16 +7,28 @@
 
   var GC = window.GradeCalc;
   var STORAGE_KEY = 'gradeCalculator.v1';
-  var SHORT_PART = { term: 'Term', cpt: 'CPT', final: 'Final exam', attendance: 'Attendance' };
-  var SOLVE_PHRASE = { term: 'the term', cpt: 'the CPT', final: 'the final exam', attendance: 'attendance & participation' };
+  var COURSE_NAME_MAX = 40;
+
+  // Name, short name (results table) and phrase (solver sentences) for each course part.
+  var PARTS = {
+    term: { label: 'Term', short: 'Term', phrase: 'the term' },
+    cpt: { label: 'CPT', short: 'CPT', phrase: 'the CPT' },
+    final: { label: 'Final exam', short: 'Final exam', phrase: 'the final exam' },
+    attendance: { label: 'Attendance & Participation', short: 'Attendance', phrase: 'attendance & participation' }
+  };
 
   var tabsEl = document.getElementById('tabs');
+  var tabsBar = document.getElementById('tabs-bar');
   var panelsEl = document.getElementById('panels');
   var fileInput = document.getElementById('import-file');
   var toastEl = document.getElementById('toast');
+  var miniBar = document.getElementById('mini-bar');
 
   var state = loadState();
   var solverState = {};
+  var openOptions = {}; // entry key -> true while its options row is showing
+  var shownMarks = {}; // course id -> the marks last shown, so a change can ease in
+
   function solverFor(cid) {
     return solverState[cid] || (solverState[cid] = { target: '', afterBoost: false, solveFor: 'final', values: {} });
   }
@@ -37,36 +49,55 @@
   function plainNum(x) { return String(Math.round(x * 10000) / 10000); }
   function each(list, fn) { Array.prototype.forEach.call(list, fn); }
 
-  var toastTimer;
-  function toast(msg, ms) {
-    toastEl.textContent = msg;
+  var toastTimer, toastAction = null;
+  /** Shows a short message at the bottom. opts = {action: 'Undo', onAction: fn}. */
+  function toast(msg, opts) {
+    opts = opts || {};
+    toastAction = opts.onAction || null;
+    toastEl.innerHTML = esc(msg) + (opts.action ? ' <button type="button" class="toast-btn">' + esc(opts.action) + '</button>' : '');
     toastEl.classList.add('show');
+    toastEl.classList.toggle('has-action', !!opts.action);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, ms || 2600);
+    toastTimer = setTimeout(hideToast, opts.action ? 6000 : 2600);
   }
+  function hideToast() {
+    toastEl.classList.remove('show', 'has-action');
+    toastAction = null;
+  }
+  toastEl.addEventListener('click', function (e) {
+    if (!e.target.closest('.toast-btn') || !toastAction) return;
+    var fn = toastAction;
+    hideToast();
+    fn();
+  });
 
   // ------------------------------------------------------------ data model
 
-  function blankMark() { return { score: '', outOf: '' }; }
+  function blankMark() { return { score: '', outOf: '', pct: '' }; }
 
   function newAssessment(cid, type) {
-    var a = { id: uid(), name: '', type: type || 'test', weight: '', predicted: false, disabled: false };
+    var a = { id: uid(), name: '', type: type || 'test', weight: '', predicted: false, asPercent: false, disabled: false };
     if (GC.COURSES[cid].categories) {
       a.marks = {};
       GC.CATEGORY_ORDER.forEach(function (k) { a.marks[k] = blankMark(); });
     } else {
       a.score = '';
       a.outOf = '';
+      a.pct = '';
     }
     return a;
+  }
+
+  function newCpt() {
+    return { id: uid(), name: '', score: '', outOf: '', pct: '', predicted: false, asPercent: false, disabled: false };
   }
 
   function blankCourse() {
     return {
       assessments: [],
       cpt: [],
-      final: { score: '', outOf: '100', predicted: false },
-      attendance: { score: '', outOf: '10', predicted: false },
+      final: { score: '', outOf: '100', pct: '', predicted: false, asPercent: false },
+      attendance: { score: '', outOf: '10', pct: '', predicted: false, asPercent: false },
       settings: {}
     };
   }
@@ -76,23 +107,27 @@
     return (settings.customTypes || []).some(function (ct) { return ct.id === type; });
   }
 
+  function normalizeMark(raw) {
+    raw = isObj(raw) ? raw : {};
+    return { score: str(raw.score), outOf: str(raw.outOf), pct: str(raw.pct) };
+  }
+
   function normalizeAssessment(cid, raw, settings) {
-    var def = GC.COURSES[cid];
     var a = newAssessment(cid);
     if (raw.id) a.id = String(raw.id);
     a.name = str(raw.name);
     a.type = typeExists(cid, settings, raw.type) ? raw.type : 'test';
     a.weight = str(raw.weight);
     a.predicted = !!raw.predicted;
+    a.asPercent = !!raw.asPercent;
     a.disabled = !!raw.disabled;
-    if (def.categories) {
-      GC.CATEGORY_ORDER.forEach(function (k) {
-        var m = isObj(raw.marks) && isObj(raw.marks[k]) ? raw.marks[k] : {};
-        a.marks[k] = { score: str(m.score), outOf: str(m.outOf) };
-      });
+    if (GC.COURSES[cid].categories) {
+      GC.CATEGORY_ORDER.forEach(function (k) { a.marks[k] = normalizeMark(isObj(raw.marks) ? raw.marks[k] : null); });
     } else {
-      a.score = str(raw.score);
-      a.outOf = str(raw.outOf);
+      var m = normalizeMark(raw);
+      a.score = m.score;
+      a.outOf = m.outOf;
+      a.pct = m.pct;
     }
     return a;
   }
@@ -126,13 +161,21 @@
     }
     if (Array.isArray(raw.cpt)) {
       c.cpt = raw.cpt.filter(isObj).map(function (e) {
-        return { id: e.id ? String(e.id) : uid(), name: str(e.name), score: str(e.score), outOf: str(e.outOf), predicted: !!e.predicted, disabled: !!e.disabled };
+        var x = normalizeMark(e);
+        x.id = e.id ? String(e.id) : uid();
+        x.name = str(e.name);
+        x.predicted = !!e.predicted;
+        x.asPercent = !!e.asPercent;
+        x.disabled = !!e.disabled;
+        return x;
       });
     }
     ['final', 'attendance'].forEach(function (slot) {
-      if (isObj(raw[slot])) {
-        c[slot] = { score: str(raw[slot].score), outOf: str(raw[slot].outOf), predicted: !!raw[slot].predicted };
-      }
+      if (!isObj(raw[slot])) return;
+      var x = normalizeMark(raw[slot]);
+      x.predicted = !!raw[slot].predicted;
+      x.asPercent = !!raw[slot].asPercent;
+      c[slot] = x;
     });
     return c;
   }
@@ -168,7 +211,10 @@
   }
 
   function makeStarterCpt(d) {
-    return { id: uid(), name: str(d.name).trim(), score: '', outOf: str(d.outOf), predicted: false, disabled: false };
+    var e = newCpt();
+    e.name = str(d.name).trim();
+    e.outOf = str(d.outOf);
+    return e;
   }
 
   /**
@@ -184,8 +230,6 @@
   // Built-in courses (calc.js) can be hidden; courses people make themselves
   // (state.customCourses) can be renamed and deleted. Both keep their marks in
   // state.courses[id].
-
-  var COURSE_NAME_MAX = 40;
 
   function customIds(s) { return s.customCourses.map(function (cc) { return cc.id; }); }
 
@@ -266,12 +310,14 @@
       c.final.predicted || c.attendance.predicted;
   }
 
+  function listKey(kind) { return kind === 'cpt' ? 'cpt' : 'assessments'; }
+
   function findEntry(cid, el) {
     var c = state.courses[cid];
     var kind = el.getAttribute('data-kind');
-    if (kind === 'single') return c[el.getAttribute('data-slot')];
-    var list = kind === 'cpt' ? c.cpt : c.assessments;
     var id = el.getAttribute('data-id');
+    if (kind === 'single') return c[id];
+    var list = c[listKey(kind)];
     for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
     return null;
   }
@@ -280,6 +326,12 @@
     var parts = field.split('.');
     if (parts.length === 2) obj.marks[parts[0]][parts[1]] = value;
     else obj[field] = value;
+  }
+
+  /** True if no "out of" has been entered, so a percentage is the only way to predict it. */
+  function hasNoOutOf(obj) {
+    var marks = obj.marks ? GC.CATEGORY_ORDER.map(function (k) { return obj.marks[k]; }) : [obj];
+    return marks.every(function (m) { return str(m.outOf).trim() === ''; });
   }
 
   function findCustomType(cid, id) {
@@ -314,42 +366,43 @@
     each(panelsEl.children, function (p) {
       p.hidden = p.getAttribute('data-course') !== cid;
     });
+    renderMiniBar();
   }
 
   function panelShell(cid) {
     var def = GC.COURSES[cid];
     var html = '<section class="panel" id="panel-' + cid + '" role="tabpanel" aria-labelledby="course-title-' + cid + '" data-course="' + cid + '"' +
-      (cid === state.active ? '' : ' hidden') + '>';
-    html += '<div class="course-head"><h2 id="course-title-' + cid + '">' + esc(def.name) + '</h2>' +
-      '<button type="button" class="link-btn quiet" data-course-action="open">' + (def.custom ? 'Edit course' : 'Hide or add courses') + '</button></div>';
-    html += '<div class="scorecard" data-region="results" aria-live="polite"></div>';
+      (cid === state.active ? '' : ' hidden') + '><div class="panel-main">';
+    html += '<h2 class="course-name" id="course-title-' + cid + '">' + esc(def.name) + '</h2>';
 
-    html += '<section class="block"><h3>Assessments</h3>';
+    html += '<section class="block block-assessments"><h3>Assessments</h3>';
     if (def.categories) {
-      html += '<p class="hint">Enter Knowledge (K), Thinking (T), Communication (C) and Application (A) separately. ' +
+      html += '<p class="hint">Enter Knowledge, Thinking, Communication and Application separately. ' +
         'Leave a category blank if the assessment didn\'t test it.</p>';
     }
     html += '<div class="rows" data-region="assessments"></div><div class="list-actions">' +
       '<button type="button" class="add-btn" data-action="add-assessment">+ Add assessment</button>' +
-      (hasStarters(cid) ? '<button type="button" class="link-btn quiet" data-action="clear-marks">Clear my marks</button>' : '') +
+      '<button type="button" class="add-btn predict" data-action="add-prediction">+ Add prediction</button>' +
+      (hasStarters(cid) ? '<button type="button" class="quiet-btn" data-action="clear-marks">Clear my marks</button>' : '') +
       '</div></section>';
 
     if (def.parts.indexOf('cpt') !== -1) {
-      html += '<section class="block"><h3>CPT</h3>' +
-        '<p class="hint">Add each CPT mark. Together they count as total score divided by total out of.</p>' +
-        '<div class="rows" data-region="cpt"></div>' +
-        '<button type="button" class="add-btn" data-action="add-cpt">+ Add CPT mark</button></section>';
+      html += '<section class="block block-cpt"><h3>CPT</h3>' +
+        '<p class="hint">Together these count as total score divided by total out of.</p>' +
+        '<div class="rows" data-region="cpt"></div><div class="list-actions">' +
+        '<button type="button" class="add-btn" data-action="add-cpt">+ Add CPT mark</button></div></section>';
     }
 
-    html += '<section class="block"><h3>Final exam and attendance</h3>' +
-      '<p class="hint">Leave these blank if you don\'t know the mark yet. They\'re left out until you fill them in.</p><div class="rows">' +
-      singleHtml('final', 'Final exam') + singleHtml('attendance', 'Attendance & Participation') + '</div></section>';
+    html += '<section class="block block-singles"><h3>Final exam and attendance</h3>' +
+      '<p class="hint">Leave these blank until you know them. Blank parts are left out of your mark.</p>' +
+      '<div class="rows" data-region="singles"></div></section>';
 
-    html += '<details class="block fold"><summary><span class="fold-title">Reverse solver</span>' +
-      '<span class="fold-sub">Work out the mark you need on one part</span></summary><div data-region="solver"></div></details>';
-    html += '<details class="block fold"><summary><span class="fold-title">Weights and assessment types</span>' +
-      '<span class="fold-sub">Change weights or add your own types</span></summary><div data-region="settings"></div></details>';
-    html += '</section>';
+    html += '<details class="block fold block-settings"><summary><span class="fold-title">Weights and assessment types</span>' +
+      '<span class="fold-sub">Change how much each part counts, or add your own types</span></summary><div data-region="settings"></div></details>';
+    html += '</div><div class="panel-side">' +
+      '<section class="card summary" data-region="results" aria-label="Course mark"></section>' +
+      '<section class="card solver-card"><h3>What do I need?</h3><div data-region="solver"></div></section>' +
+      '</div></section>';
     return html;
   }
 
@@ -358,93 +411,124 @@
       ' value="' + esc(value) + '" placeholder="' + placeholder + '" aria-label="' + esc(label) + '">';
   }
 
-  function scoreHtml(prefix, m, label) {
+  /** Score / out of inputs, or a single percentage input for a predicted entry entered as a percentage. */
+  function scoreHtml(prefix, m, label, asPercent) {
+    if (asPercent) {
+      return '<span class="score">' + numInput(prefix + 'pct', m.pct, label + ' predicted percentage', '') +
+        '<span class="unit" aria-hidden="true">%</span></span>';
+    }
     return '<span class="score">' +
       numInput(prefix + 'score', m.score, label + ' score', 'score') +
       '<span class="slash" aria-hidden="true">/</span>' +
       numInput(prefix + 'outOf', m.outOf, label + ' out of', 'out of') + '</span>';
   }
 
-  /** Grip for dragging an entry up or down; arrow keys move it too. */
-  function dragHandle(context) {
+  var ICON_GRIP = '<svg width="10" height="16" viewBox="0 0 10 16" aria-hidden="true" focusable="false">' +
+    '<circle cx="2" cy="2" r="1.6"/><circle cx="8" cy="2" r="1.6"/><circle cx="2" cy="8" r="1.6"/>' +
+    '<circle cx="8" cy="8" r="1.6"/><circle cx="2" cy="14" r="1.6"/><circle cx="8" cy="14" r="1.6"/></svg>';
+  var ICON_MORE = '<svg width="18" height="4" viewBox="0 0 18 4" aria-hidden="true" focusable="false">' +
+    '<circle cx="2" cy="2" r="2"/><circle cx="9" cy="2" r="2"/><circle cx="16" cy="2" r="2"/></svg>';
+
+  function entryKey(cid, kind, id) { return cid + ':' + kind + ':' + id; }
+
+  function entryStart(cid, kind, id, obj, extra) {
+    var cls = 'entry' + (extra || '') + (obj.predicted && !obj.disabled ? ' is-predicted' : '') +
+      (obj.disabled ? ' is-off' : '') + (openOptions[entryKey(cid, kind, id)] ? ' is-open' : '');
+    return '<div class="' + cls + '" data-kind="' + kind + '" data-id="' + esc(id) + '">';
+  }
+
+  /** Drag grip (drag, or arrow keys while focused) and the count checkbox. */
+  function rowControls(obj, context) {
     return '<button type="button" class="drag-handle" aria-label="Move ' + esc(context) + '. Use the up and down arrow keys."' +
-      ' title="Drag to move">' +
-      '<svg width="10" height="16" viewBox="0 0 10 16" aria-hidden="true" focusable="false">' +
-      '<circle cx="2" cy="2" r="1.6"/><circle cx="8" cy="2" r="1.6"/><circle cx="2" cy="8" r="1.6"/>' +
-      '<circle cx="8" cy="8" r="1.6"/><circle cx="2" cy="14" r="1.6"/><circle cx="8" cy="14" r="1.6"/></svg></button>';
-  }
-
-  /** Drag handle + count checkbox + name input; unticking leaves the entry out of every mark. */
-  function nameLine(obj, placeholder, label, context) {
-    return '<div class="name-line">' + dragHandle(context) +
+      ' title="Drag to move">' + ICON_GRIP + '</button>' +
       '<input type="checkbox" class="count-check" data-field="counted"' + (obj.disabled ? '' : ' checked') +
-      ' aria-label="Count ' + esc(context) + ' in my mark" title="Count this in my mark">' +
-      '<input type="text" class="blank name" data-field="name" value="' + esc(obj.name) + '" placeholder="' + placeholder + '"' +
-      ' aria-label="' + label + '" autocomplete="off"></div>';
+      ' aria-label="Count ' + esc(context) + ' in my mark" title="Count this in my mark">';
   }
 
-  function deleteBtn(context) {
-    return '<button type="button" class="delete-btn" data-action="delete-entry" aria-label="Delete ' + esc(context) + '">Delete</button>';
+  function predictedTag(obj) {
+    return obj.predicted ? '<span class="tag">Predicted</span>' : '';
   }
 
-  function predictedToggle(on) {
-    return '<label class="check"><input type="checkbox" data-field="predicted"' + (on ? ' checked' : '') + '> Predicted</label>';
+  function nameCell(obj, placeholder, label) {
+    return '<div class="name-cell"><input type="text" class="blank name" data-field="name" value="' + esc(obj.name) + '"' +
+      ' placeholder="' + placeholder + '" aria-label="' + label + '" autocomplete="off">' + predictedTag(obj) + '</div>';
+  }
+
+  function moreBtn(cid, kind, id, context) {
+    var open = !!openOptions[entryKey(cid, kind, id)];
+    return '<button type="button" class="more-btn" data-action="toggle-options" aria-expanded="' + open + '"' +
+      ' aria-label="Options for ' + esc(context) + '" title="Options">' + ICON_MORE + '</button>';
+  }
+
+  /**
+   * The row under an entry that ⋯ opens: Predicted, how a prediction is entered,
+   * and (for assessments) its own weight and Delete.
+   */
+  function optionsHtml(cid, kind, id, obj, context, typeWeight) {
+    var open = !!openOptions[entryKey(cid, kind, id)];
+    var group = 'enter-' + cid + '-' + kind + '-' + id;
+    var html = '<div class="entry-options"' + (open ? '' : ' hidden') + '>' +
+      '<label class="switch"><input type="checkbox" role="switch" data-field="predicted"' + (obj.predicted ? ' checked' : '') + '>' +
+      '<span class="switch-track" aria-hidden="true"></span> Predicted</label>';
+    if (obj.predicted) {
+      html += '<fieldset class="seg"><legend>Enter as</legend>' +
+        '<label><input type="radio" name="' + esc(group) + '" data-field="asPercent" value="0"' + (obj.asPercent ? '' : ' checked') + '><span>Score</span></label>' +
+        '<label><input type="radio" name="' + esc(group) + '" data-field="asPercent" value="1"' + (obj.asPercent ? ' checked' : '') + '><span>Percent</span></label>' +
+        '</fieldset>';
+    }
+    if (typeWeight != null) {
+      html += '<label class="weight-field">Weight ' +
+        '<input type="text" inputmode="decimal" autocomplete="off" class="blank num small" data-field="weight" value="' + esc(obj.weight) + '"' +
+        ' placeholder="' + typeWeight + '" aria-label="' + esc(context) + ' weight (blank uses the type weight of ' + typeWeight + ')"></label>';
+    }
+    if (kind !== 'single') {
+      html += '<button type="button" class="delete-btn" data-action="delete-entry">Delete</button>';
+    }
+    return html + '</div>';
   }
 
   function assessmentHtml(cid, a, index) {
     var def = GC.COURSES[cid];
-    var w = weightsFor(cid);
     var context = a.name ? a.name : 'Assessment ' + (index + 1);
+    var asPercent = GC.usesPercent(a);
+    var typeWeight = plainNum(weightsFor(cid).types[a.type] || 0);
     var options = typesFor(cid).map(function (t) {
       return '<option value="' + esc(t.id) + '"' + (t.id === a.type ? ' selected' : '') + '>' + esc(t.label) + '</option>';
     }).join('');
-    var typeWeight = w.types[a.type] != null ? plainNum(w.types[a.type]) : '0';
 
-    var html = '<div class="entry' + (a.predicted ? ' is-predicted' : '') + (def.categories ? ' has-cats' : '') + '" data-kind="assessment" data-id="' + esc(a.id) + '">';
-    html += '<div class="entry-main">' + nameLine(a, 'Untitled assessment', 'Assessment name', context);
+    var html = entryStart(cid, 'assessment', a.id, a, def.categories ? ' has-cats' : '') +
+      '<div class="entry-row">' + rowControls(a, context) + nameCell(a, 'Untitled assessment', 'Assessment name') +
+      '<div class="entry-line"><select class="type-select" data-field="type" aria-label="' + esc(context) + ' type">' + options + '</select>' +
+      (def.categories ? '' : scoreHtml('', a, context, asPercent) + '<span class="pct" data-pct=""></span>') +
+      '</div>' + moreBtn(cid, 'assessment', a.id, context) + '</div>';
     if (def.categories) {
-      html += '</div><div class="cats">' + GC.CATEGORY_ORDER.map(function (k) {
-        return '<div class="cat-row"><span class="cat" title="' + GC.CATEGORY_LABELS[k] + '">' + k + '</span>' +
-          scoreHtml(k + '.', a.marks[k], context + ' ' + GC.CATEGORY_LABELS[k]) +
+      html += '<div class="cats">' + GC.CATEGORY_ORDER.map(function (k) {
+        return '<div class="cat-row"><abbr class="cat" title="' + GC.CATEGORY_LABELS[k] + '">' + k + '</abbr>' +
+          scoreHtml(k + '.', a.marks[k], context + ' ' + GC.CATEGORY_LABELS[k], asPercent) +
           '<span class="pct" data-pct="' + k + '"></span></div>';
       }).join('') + '</div>';
-    } else {
-      html += scoreHtml('', a, context) + '<span class="pct" data-pct=""></span></div>';
     }
-    html += '<div class="entry-meta">' +
-      '<select class="type-select" data-field="type" aria-label="' + esc(context) + ' type">' + options + '</select>' +
-      '<label class="weight-field">Weight ' +
-      '<input type="text" inputmode="decimal" autocomplete="off" class="blank num small" data-field="weight" value="' + esc(a.weight) + '"' +
-      ' placeholder="' + typeWeight + '" aria-label="' + esc(context) + ' weight (blank uses the type weight of ' + typeWeight + ')"></label>' +
-      predictedToggle(a.predicted) + deleteBtn(context) +
-      '</div></div>';
-    return html;
+    return html + optionsHtml(cid, 'assessment', a.id, a, context, typeWeight) + '</div>';
   }
 
   function cptHtml(cid, e, index) {
     var context = e.name ? e.name : 'CPT mark ' + (index + 1);
-    return '<div class="entry' + (e.predicted ? ' is-predicted' : '') + '" data-kind="cpt" data-id="' + esc(e.id) + '">' +
-      '<div class="entry-main">' + nameLine(e, 'Untitled CPT mark', 'CPT mark name', context) +
-      scoreHtml('', e, context) + '<span class="pct" data-pct=""></span></div>' +
-      '<div class="entry-meta">' + predictedToggle(e.predicted) + deleteBtn(context) + '</div></div>';
+    return entryStart(cid, 'cpt', e.id, e) +
+      '<div class="entry-row">' + rowControls(e, context) + nameCell(e, 'Untitled CPT mark', 'CPT mark name') +
+      '<div class="entry-line">' + scoreHtml('', e, context, GC.usesPercent(e)) + '<span class="pct" data-pct=""></span></div>' +
+      moreBtn(cid, 'cpt', e.id, context) + '</div>' +
+      optionsHtml(cid, 'cpt', e.id, e, context, null) + '</div>';
   }
 
-  function singleHtml(slot, title) {
-    return '<div class="entry" data-kind="single" data-slot="' + slot + '">' +
-      '<div class="entry-main"><span class="name static">' + esc(title) + '<span class="part-weight" data-weight="' + slot + '"></span></span>' +
-      scoreHtml('', blankMark(), title) + '<span class="pct" data-pct=""></span></div>' +
-      '<div class="entry-meta">' + predictedToggle(false) + '</div></div>';
-  }
-
-  function fillSingles(cid, panel) {
-    var c = state.courses[cid];
-    ['final', 'attendance'].forEach(function (slot) {
-      var el = panel.querySelector('[data-slot="' + slot + '"]');
-      el.querySelector('[data-field="score"]').value = c[slot].score;
-      el.querySelector('[data-field="outOf"]').value = c[slot].outOf;
-      el.querySelector('[data-field="predicted"]').checked = !!c[slot].predicted;
-      updateEntry(cid, el);
-    });
+  function singleHtml(cid, slot) {
+    var e = state.courses[cid][slot];
+    var title = PARTS[slot].label;
+    return entryStart(cid, 'single', slot, e, ' single') +
+      '<div class="entry-row"><div class="name-cell static"><span class="name-text">' + esc(title) +
+      '<span class="part-weight" data-weight="' + slot + '"></span></span>' + predictedTag(e) + '</div>' +
+      '<div class="entry-line">' + scoreHtml('', e, title, GC.usesPercent(e)) + '<span class="pct" data-pct=""></span></div>' +
+      moreBtn(cid, 'single', slot, title) + '</div>' +
+      optionsHtml(cid, 'single', slot, e, title, null) + '</div>';
   }
 
   function region(cid, name) {
@@ -470,21 +554,41 @@
     each(el.querySelectorAll('.entry'), function (e) { updateEntry(cid, e); });
   }
 
+  function renderSingles(cid) {
+    var el = region(cid, 'singles');
+    el.innerHTML = singleHtml(cid, 'final') + singleHtml(cid, 'attendance');
+    each(el.querySelectorAll('.entry'), function (e) { updateEntry(cid, e); });
+    updateSettingsInfo(cid);
+  }
+
+  function renderList(cid, kind) {
+    if (kind === 'cpt') renderCpt(cid);
+    else if (kind === 'single') renderSingles(cid);
+    else renderAssessments(cid);
+  }
+
   function markInvalid(input, bad) { if (input) input.classList.toggle('invalid', bad); }
 
   /** Updates an entry's percentages, predicted styling and invalid-input highlighting. */
   function updateEntry(cid, el) {
     var obj = findEntry(cid, el);
     if (!obj) return;
+    var asPercent = GC.usesPercent(obj);
     el.classList.toggle('is-predicted', !!obj.predicted && !obj.disabled);
     el.classList.toggle('is-off', !!obj.disabled);
     each(el.querySelectorAll('.pct'), function (span) {
       var cat = span.getAttribute('data-pct');
       var m = cat ? obj.marks[cat] : obj;
+      var prefix = cat ? cat + '.' : '';
+      if (asPercent) {
+        // The percentage is what was typed, so there's nothing to show beside it.
+        span.textContent = '';
+        var pt = str(m.pct).trim(), pn = GC.toNumber(pt);
+        markInvalid(el.querySelector('[data-field="' + prefix + 'pct"]'), pt !== '' && (pn == null || pn < 0));
+        return;
+      }
       var p = GC.percent(m.score, m.outOf);
       span.textContent = p == null ? '' : GC.format2(p) + '%';
-
-      var prefix = cat ? cat + '.' : '';
       var s = GC.toNumber(m.score), o = GC.toNumber(m.outOf);
       var scoreText = str(m.score).trim(), outText = str(m.outOf).trim();
       markInvalid(el.querySelector('[data-field="' + prefix + 'score"]'), scoreText !== '' && (s == null || s < 0));
@@ -500,13 +604,18 @@
 
   // --------------------------------------------------------------- results
 
-  function renderResults(cid) {
-    var def = GC.COURSES[cid];
+  function marksFor(cid) {
     var c = state.courses[cid];
     var w = weightsFor(cid);
     var cur = GC.courseMark(cid, c, w, false);
-    var anyPred = hasPredicted(c);
-    var pred = anyPred ? GC.courseMark(cid, c, w, true) : null;
+    var pred = hasPredicted(c) ? GC.courseMark(cid, c, w, true) : null;
+    return { w: w, cur: cur, pred: pred && pred.raw != null ? pred : null, anyPred: hasPredicted(c) };
+  }
+
+  function renderResults(cid) {
+    var def = GC.COURSES[cid];
+    var m = marksFor(cid);
+    var cur = m.cur, pred = m.pred, w = m.w;
     var html = '';
 
     if (Math.abs(cur.totalWeight - 100) > 1e-9) {
@@ -514,39 +623,36 @@
         '%, not 100%. Fix them under Weights and assessment types.</p>';
     }
 
-    if (cur.raw == null && !(pred && pred.raw != null)) {
+    if (cur.raw == null && !pred) {
       region(cid, 'results').innerHTML = html +
-        '<p class="score-empty">Enter a mark below and your course mark appears here.</p>';
+        '<p class="score-empty">Enter a mark and your course mark shows up here.</p>';
+      if (cid === state.active) renderMiniBar();
       return;
     }
 
-    html += '<div class="score-top">';
     if (cur.raw != null) {
-      html += '<div class="pen-mark" role="img" aria-label="Current mark ' + pct(cur.raw) + '">' +
+      html += '<div class="score-top"><div class="pen-mark" role="img" aria-label="Current mark ' + pct(cur.raw) + '">' +
         '<span class="pen-value">' + pct(cur.raw) + '</span></div>' +
-        '<dl class="score-stats">' +
-        (def.ap ? '<div class="boost"><dt>AP boosted</dt><dd>' + pct(cur.boosted) + '</dd></div>' : '') +
-        '</dl>';
+        (def.ap ? '<p class="boost"><span class="boost-value">' + pct(cur.boosted) + '</span><span class="boost-label">with AP boost</span></p>' : '') +
+        '</div><p class="score-caption">Your mark from real marks only</p>';
     } else {
-      html += '<p class="score-empty">No real marks yet. Only predicted ones.</p>';
+      html += '<p class="score-empty">No real marks yet, only predictions.</p>';
     }
-    html += '</div>';
-    html += '<p class="score-caption">Current mark from real marks only</p>';
 
-    if (pred && pred.raw != null) {
+    if (pred) {
       var delta = cur.raw != null ? pred.raw - cur.raw : null;
-      var deltaText = delta == null ? '' : '<span class="delta">' + (delta >= 0 ? '+' : '−') + GC.format2(Math.abs(delta)) + '</span>';
-      html += '<div class="what-if"><span class="what-if-label">With predicted marks</span>' +
-        '<span class="what-if-value">' + pct(pred.raw) + '</span>' + deltaText +
-        (def.ap ? '<span class="what-if-extra">AP boosted ' + pct(pred.boosted) + '</span>' : '') + '</div>';
-    } else if (!anyPred) {
-      html += '<p class="what-if-hint">Tick Predicted on any entry to see a what-if mark.</p>';
+      html += '<div class="what-if"><span class="what-if-label">With predictions</span>' +
+        '<span class="what-if-value">' + pct(pred.raw) + '</span>' +
+        (delta == null ? '' : '<span class="delta">' + (delta >= 0 ? '+' : '−') + GC.format2(Math.abs(delta)) + '</span>') +
+        (def.ap ? '<span class="what-if-extra">' + pct(pred.boosted) + ' with AP boost</span>' : '') + '</div>';
+    } else if (!m.anyPred) {
+      html += '<p class="what-if-hint">Add a prediction to see what your mark could be.</p>';
     }
 
     if (cur.raw != null) {
       html += '<table class="sheet"><thead><tr><th scope="col">Part</th><th scope="col">Mark</th><th scope="col">Weight</th></tr></thead><tbody>';
       def.parts.forEach(function (p) {
-        html += sheetRow(SHORT_PART[p], cur.parts[p], w.components[p], false);
+        html += sheetRow(PARTS[p].short, cur.parts[p], w.components[p], false);
         if (p === 'term' && cur.categories) {
           GC.CATEGORY_ORDER.forEach(function (k) {
             html += sheetRow(GC.CATEGORY_LABELS[k], cur.categories[k], w.categories[k], true);
@@ -559,7 +665,14 @@
           'Those parts are scaled up to count as the whole mark.</p>';
       }
     }
-    region(cid, 'results').innerHTML = html;
+    var box = region(cid, 'results');
+    box.innerHTML = html;
+    var shown = pct(cur.raw) + '|' + (pred ? pct(pred.raw) : '');
+    if (shownMarks[cid] != null && shownMarks[cid] !== shown) {
+      each(box.querySelectorAll('.pen-value, .boost-value, .what-if-value, .delta'), function (el) { el.classList.add('changed'); });
+    }
+    shownMarks[cid] = shown;
+    if (cid === state.active) renderMiniBar();
   }
 
   function sheetRow(label, value, weight, sub) {
@@ -567,28 +680,76 @@
       '<td>' + (value == null ? 'Not entered' : pct(value)) + '</td><td>' + plainNum(weight) + '%</td></tr>';
   }
 
+  // ------------------------------------------------------------- mini bar
+  // On phones, a bar at the bottom keeps the course mark in view once the
+  // full summary has scrolled away.
+
+  var wideScreen = window.matchMedia('(min-width: 900px)');
+
+  function renderMiniBar() {
+    var cid = state.active;
+    var m = marksFor(cid);
+    if (m.cur.raw == null && !m.pred) {
+      miniBar.innerHTML = '';
+    } else {
+      miniBar.innerHTML = '<span class="mini-name">' + esc(GC.COURSES[cid].shortName) + '</span>' +
+        (m.cur.raw != null ? '<span class="mini-mark">' + pct(m.cur.raw) + '</span>' : '') +
+        (m.pred ? '<span class="mini-pred">' + pct(m.pred.raw) + ' predicted</span>' : '');
+    }
+    updateMiniBar();
+  }
+
+  function updateMiniBar() {
+    var summary = region(state.active, 'results');
+    var show = false;
+    if (summary && miniBar.innerHTML && !wideScreen.matches) {
+      show = summary.getBoundingClientRect().bottom < tabsBar.getBoundingClientRect().bottom;
+    }
+    miniBar.hidden = !show;
+    document.body.classList.toggle('has-mini', show);
+  }
+
+  var miniQueued = false;
+  window.addEventListener('scroll', function () {
+    if (miniQueued) return;
+    miniQueued = true;
+    requestAnimationFrame(function () { miniQueued = false; updateMiniBar(); });
+  }, { passive: true });
+  window.addEventListener('resize', updateMiniBar);
+
+  miniBar.addEventListener('click', function () {
+    var summary = region(state.active, 'results');
+    if (summary) summary.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  // The tabs bar sticks to the top; other sticky things sit below it.
+  function measureBar() {
+    document.documentElement.style.setProperty('--bar-h', tabsBar.offsetHeight + 'px');
+  }
+  measureBar();
+  if (window.ResizeObserver) new ResizeObserver(measureBar).observe(tabsBar);
+
   // ---------------------------------------------------------------- solver
 
   function renderSolver(cid) {
     var def = GC.COURSES[cid];
     var s = solverFor(cid);
-    var html = '<p class="hint">Enter a course mark, then pick the part to solve for. ' +
-      'The other parts use your current real marks (shown in grey) unless you type over them. ' +
-      'Parts with no mark yet, like a final exam you haven\'t written, are left out.</p>' +
-      '<label class="field"><span class="field-label">Course mark you want (%)</span>' +
-      '<input type="text" inputmode="decimal" autocomplete="off" class="blank num wide" data-solver="target" value="' + esc(s.target) + '" placeholder="e.g. 90"></label>';
+    var html = '<label class="field"><span class="field-label">Course mark you want</span>' +
+      '<span class="unit-field"><input type="text" inputmode="decimal" autocomplete="off" class="blank num wide" data-solver="target" value="' + esc(s.target) + '" placeholder="e.g. 90">' +
+      '<span class="unit">%</span></span></label>';
     if (def.ap) {
-      html += '<fieldset class="choice"><legend class="field-label">That mark is</legend>' +
-        '<label><input type="radio" name="boost-' + cid + '" data-solver="boost" value="before"' + (s.afterBoost ? '' : ' checked') + '> Before the AP boost</label>' +
-        '<label><input type="radio" name="boost-' + cid + '" data-solver="boost" value="after"' + (s.afterBoost ? ' checked' : '') + '> After the AP boost</label>' +
+      html += '<fieldset class="seg"><legend class="field-label">That mark is</legend>' +
+        '<label><input type="radio" name="boost-' + cid + '" data-solver="boost" value="before"' + (s.afterBoost ? '' : ' checked') + '><span>Before AP boost</span></label>' +
+        '<label><input type="radio" name="boost-' + cid + '" data-solver="boost" value="after"' + (s.afterBoost ? ' checked' : '') + '><span>After AP boost</span></label>' +
         '</fieldset>';
     }
-    html += '<fieldset class="solver-parts"><legend class="field-label">Solve for</legend>';
+    html += '<fieldset class="solver-parts"><legend class="field-label">Solve for</legend>' +
+      '<p class="hint">The other parts use your real marks. Type over one to try a different mark.</p>';
     def.parts.forEach(function (p) {
       html += '<div class="solver-part"><label><input type="radio" name="solve-' + cid + '" data-solver="solveFor" value="' + p + '"' +
-        (s.solveFor === p ? ' checked' : '') + '> ' + esc(GC.PART_LABELS[p]) + ' <span class="part-weight" data-solver-weight="' + p + '"></span></label>' +
+        (s.solveFor === p ? ' checked' : '') + '><span>' + esc(PARTS[p].label) + ' <span class="part-weight" data-solver-weight="' + p + '"></span></span></label>' +
         '<input type="text" inputmode="decimal" autocomplete="off" class="blank num" data-solver="value" data-part="' + p + '"' +
-        ' value="' + esc(s.values[p] || '') + '" aria-label="' + esc(GC.PART_LABELS[p]) + ' mark (%)"></div>';
+        ' value="' + esc(s.values[p] || '') + '" aria-label="' + esc(PARTS[p].label) + ' mark (%)"></div>';
     });
     html += '</fieldset><div class="solver-result" data-region="solver-result" role="status"></div>';
     region(cid, 'solver').innerHTML = html;
@@ -625,7 +786,7 @@
         var typed = str(s.values[p]).trim();
         if (typed !== '') {
           value = GC.toNumber(typed);
-          if (value == null) invalid.push(GC.PART_LABELS[p]);
+          if (value == null) invalid.push(PARTS[p].label);
         } else {
           value = current.parts[p]; // null = no mark yet, so it's left out
         }
@@ -637,15 +798,15 @@
     var r = GC.solve({ parts: parts, solveFor: s.solveFor, target: s.target, ap: def.ap, afterBoost: def.ap && s.afterBoost });
     if (!r.ok) {
       if (r.error === 'target-range' || r.error === 'no-target') return fail('Enter a course mark from 0 to 100.');
-      if (r.error === 'zero-weight') return fail(esc(GC.PART_LABELS[s.solveFor]) + ' has a weight of 0%, so it can\'t change your mark.');
+      if (r.error === 'zero-weight') return fail(esc(PARTS[s.solveFor].label) + ' has a weight of 0%, so it can\'t change your mark.');
       return fail('Pick one part to solve for.');
     }
 
-    var label = SOLVE_PHRASE[r.id];
+    var label = PARTS[r.id].phrase;
     var targetText = GC.format2(GC.toNumber(s.target)) + '%' + (def.ap ? (s.afterBoost ? ' after the boost' : ' before the boost') : '');
     var leftOutNote = r.leftOut.length
       ? '<span class="solver-note">Left out because there\'s no mark yet: ' +
-        esc(r.leftOut.map(function (p) { return GC.PART_LABELS[p]; }).join(', ')) + '.</span>'
+        esc(r.leftOut.map(function (p) { return PARTS[p].label; }).join(', ')) + '.</span>'
       : '';
 
     if (r.status === 'too-high') {
@@ -653,7 +814,7 @@
         ', which is above 100%.' + leftOutNote);
     }
     if (r.status === 'too-low') {
-      return fail('<strong>Not possible.</strong> You\'d need <span class="need">' + pct(r.required) + '</span> on ' + label +
+      return fail('<strong>Already there.</strong> You\'d need <span class="need">' + pct(r.required) + '</span> on ' + label +
         ', which is below 0%. Even 0% gets you more than ' + targetText + '.' + leftOutNote);
     }
     out.className = 'solver-result ok';
@@ -691,17 +852,17 @@
       var id = 'set-' + cid + '-' + group + '-' + key;
       return '<div class="setting-row"><label for="' + id + '">' + esc(label) + '</label>' +
         '<span class="unit-field">' + settingInput('data-setting="' + group + '" data-key="' + key + '"', v, label, id) +
-        (unit ? '<span class="unit">' + unit + '</span>' : '') + '</span></div>';
+        '<span class="unit">' + unit + '</span></span></div>';
     }
 
     var html = '<div class="settings-group"><h4>Course parts</h4>' +
       '<p class="hint">How much each part counts toward your course mark.</p>';
     def.parts.forEach(function (p) {
       if (p === 'term' && def.categories) {
-        html += '<div class="setting-row"><span>Term <span class="part-weight">(Knowledge + Thinking + Communication + Application)</span></span>' +
+        html += '<div class="setting-row"><span>Term <span class="part-weight">(the four categories below)</span></span>' +
           '<span class="unit-field"><span class="derived" data-derived="term"></span><span class="unit">%</span></span></div>';
       } else {
-        html += row('components', p, GC.PART_LABELS[p], '%');
+        html += row('components', p, PARTS[p].label, '%');
       }
     });
     html += '<p class="setting-total" data-region="weight-total"></p></div>';
@@ -715,7 +876,7 @@
 
     html += '<div class="settings-group"><h4>Assessment types</h4>' +
       '<p class="hint">How much each type counts compared with a test. A quiz at 0.5 counts half as much as a test. ' +
-      'You can also give a single assessment its own weight in its row.</p>';
+      'To give one assessment its own weight, use ⋯ on its row.</p>';
     Object.keys(def.types).forEach(function (t) { html += row('types', t, GC.TYPE_LABELS[t], '×'); });
     (saved.customTypes || []).forEach(function (ct) {
       var id = 'ct-' + cid + '-' + ct.id;
@@ -725,7 +886,7 @@
         '<span class="unit">×</span></span>' +
         '<button type="button" class="delete-btn" data-action="delete-type" aria-label="Delete type ' + esc(ct.label || 'untitled') + '">Delete</button></div>';
     });
-    html += '<button type="button" class="add-btn" data-action="add-type">+ Add assessment type</button></div>';
+    html += '<div class="list-actions"><button type="button" class="add-btn" data-action="add-type">+ Add assessment type</button></div></div>';
     html += '<button type="button" class="plain-btn" data-action="reset-settings">Reset weights to defaults</button>';
     region(cid, 'settings').innerHTML = html;
   }
@@ -738,9 +899,11 @@
     var total = 0;
     def.parts.forEach(function (p) { total += w.components[p]; });
     var totalEl = region(cid, 'weight-total');
-    var off = Math.abs(total - 100) > 1e-9;
-    totalEl.textContent = 'Total ' + plainNum(total) + '%' + (off ? '. These should add up to 100%.' : '');
-    totalEl.classList.toggle('off', off);
+    if (totalEl) {
+      var off = Math.abs(total - 100) > 1e-9;
+      totalEl.textContent = 'Total ' + plainNum(total) + '%' + (off ? '. These should add up to 100%.' : '');
+      totalEl.classList.toggle('off', off);
+    }
 
     var derived = panel.querySelector('[data-derived="term"]');
     if (derived) derived.textContent = plainNum(w.components.term);
@@ -770,14 +933,14 @@
     renderTabs();
     panelsEl.innerHTML = visibleCourses().map(panelShell).join('');
     visibleCourses().forEach(function (cid) {
-      var panel = document.getElementById('panel-' + cid);
+      renderSettings(cid);
       renderAssessments(cid);
       renderCpt(cid);
-      fillSingles(cid, panel);
+      renderSingles(cid);
       renderSolver(cid);
-      renderSettings(cid);
       refresh(cid);
     });
+    renderMiniBar();
   }
 
   // ---------------------------------------------------------------- events
@@ -785,6 +948,15 @@
   function courseOf(el) {
     var panel = el.closest('[data-course]');
     return panel ? panel.getAttribute('data-course') : null;
+  }
+
+  /** Redraws one list and puts focus back on the control that was used. */
+  function rerenderKeepingFocus(cid, kind, id, selector) {
+    renderList(cid, kind);
+    var list = region(cid, kind === 'single' ? 'singles' : listKey(kind));
+    var entry = list && list.querySelector('[data-kind="' + kind + '"][data-id="' + CSS.escape(id) + '"]');
+    var target = entry && entry.querySelector(selector);
+    if (target) target.focus();
   }
 
   function onEdit(t) {
@@ -829,14 +1001,30 @@
     if (!entryEl || !field) return;
     var obj = findEntry(cid, entryEl);
     if (!obj) return;
+    var kind = entryEl.getAttribute('data-kind');
+    var id = entryEl.getAttribute('data-id');
+
+    if (field === 'predicted' || field === 'asPercent') {
+      if (field === 'predicted') {
+        obj.predicted = t.checked;
+        // Nothing to score it out of yet, so a percentage is the natural way to predict it.
+        if (obj.predicted && hasNoOutOf(obj)) obj.asPercent = true;
+      } else {
+        obj.asPercent = t.value === '1';
+      }
+      save();
+      rerenderKeepingFocus(cid, kind, id, field === 'predicted' ? '[data-field="predicted"]' : '[data-field="asPercent"]:checked');
+      refresh(cid);
+      return;
+    }
+
     if (field === 'counted') obj.disabled = !t.checked;
-    else setField(obj, field, t.type === 'checkbox' ? t.checked : t.value);
+    else setField(obj, field, t.value);
     save();
     if (field === 'type') {
       // Show the new type's weight as the hint in the weight box.
       var wInput = entryEl.querySelector('[data-field="weight"]');
-      var tw = weightsFor(cid).types[obj.type];
-      if (wInput) wInput.placeholder = plainNum(tw || 0);
+      if (wInput) wInput.placeholder = plainNum(weightsFor(cid).types[obj.type] || 0);
     }
     updateEntry(cid, entryEl);
     refresh(cid);
@@ -846,6 +1034,7 @@
     if (e.target.matches('input[type="text"]')) onEdit(e.target);
   });
   document.addEventListener('change', function (e) {
+    if (e.target.closest('dialog')) return;
     if (e.target.matches('input[type="checkbox"], input[type="radio"], select')) onEdit(e.target);
   });
 
@@ -857,9 +1046,38 @@
     if (first) first.focus({ preventScroll: true });
   }
 
+  function deleteEntry(cid, entryEl) {
+    var c = state.courses[cid];
+    var kind = entryEl.getAttribute('data-kind');
+    var obj = findEntry(cid, entryEl);
+    if (!obj) return;
+    var key = listKey(kind);
+    var index = c[key].indexOf(obj);
+    c[key].splice(index, 1);
+    save();
+    renderList(cid, kind);
+    refresh(cid);
+    var name = obj.name.trim() || (kind === 'cpt' ? 'CPT mark' : 'Assessment');
+    toast(name + ' deleted', {
+      action: 'Undo',
+      onAction: function () {
+        var list = state.courses[cid] && state.courses[cid][key];
+        if (!list) return;
+        list.splice(Math.min(index, list.length), 0, obj);
+        save();
+        if (!region(cid, key)) return;
+        renderList(cid, kind);
+        refresh(cid);
+      }
+    });
+  }
+
   document.addEventListener('click', function (e) {
+    if (e.target.closest('dialog')) return;
+
     var tab = e.target.closest('[data-tab]');
     if (tab) { setActive(tab.getAttribute('data-tab')); return; }
+    if (e.target.closest('[data-course-action="open"]')) { openCourseDialog(); return; }
 
     var btn = e.target.closest('[data-action]');
     if (!btn) return;
@@ -872,15 +1090,45 @@
     if (!cid) return;
     var c = state.courses[cid];
 
-    if (action === 'add-assessment') {
+    if (action === 'toggle-options') {
+      var entryEl = btn.closest('[data-kind]');
+      var key = entryKey(cid, entryEl.getAttribute('data-kind'), entryEl.getAttribute('data-id'));
+      var open = !openOptions[key];
+      if (open) openOptions[key] = true;
+      else delete openOptions[key];
+      entryEl.classList.toggle('is-open', open);
+      btn.setAttribute('aria-expanded', open);
+      var opts = entryEl.querySelector('.entry-options');
+      opts.hidden = !open;
+      opts.classList.toggle('opening', open);
+      return;
+    }
+
+    if (action === 'add-assessment' || action === 'add-prediction') {
       var last = c.assessments[c.assessments.length - 1];
-      c.assessments.push(newAssessment(cid, last ? last.type : 'test'));
+      var a = newAssessment(cid, last ? last.type : 'test');
+      if (action === 'add-prediction') {
+        a.predicted = true;
+        a.asPercent = true;
+      }
+      c.assessments.push(a);
       save();
       renderAssessments(cid);
       refresh(cid);
       focusNew(region(cid, 'assessments'));
       return;
     }
+
+    if (action === 'add-cpt') {
+      c.cpt.push(newCpt());
+      save();
+      renderCpt(cid);
+      refresh(cid);
+      focusNew(region(cid, 'cpt'));
+      return;
+    }
+
+    if (action === 'delete-entry') return deleteEntry(cid, btn.closest('[data-kind]'));
 
     if (action === 'clear-marks') {
       var hasCpt = GC.COURSES[cid].parts.indexOf('cpt') !== -1;
@@ -893,34 +1141,6 @@
       renderCpt(cid);
       refresh(cid);
       toast('Marks cleared');
-      return;
-    }
-
-    if (action === 'add-cpt') {
-      c.cpt.push({ id: uid(), name: '', score: '', outOf: '', predicted: false, disabled: false });
-      save();
-      renderCpt(cid);
-      refresh(cid);
-      focusNew(region(cid, 'cpt'));
-      return;
-    }
-
-    if (action === 'delete-entry') {
-      var entryEl = btn.closest('[data-kind]');
-      var kind = entryEl.getAttribute('data-kind');
-      var obj = findEntry(cid, entryEl);
-      if (!obj) return;
-      var name = obj.name ? '"' + obj.name + '"' : 'this ' + (kind === 'cpt' ? 'CPT mark' : 'assessment');
-      if (!confirm('Delete ' + name + '?')) return;
-      if (kind === 'cpt') {
-        c.cpt = c.cpt.filter(function (x) { return x !== obj; });
-        renderCpt(cid);
-      } else {
-        c.assessments = c.assessments.filter(function (x) { return x !== obj; });
-        renderAssessments(cid);
-      }
-      save();
-      refresh(cid);
       return;
     }
 
@@ -940,12 +1160,12 @@
     if (action === 'delete-type') {
       var typeId = btn.closest('[data-ctype]').getAttribute('data-ctype');
       var ct = findCustomType(cid, typeId);
-      var users = c.assessments.filter(function (a) { return a.type === typeId; });
+      var users = c.assessments.filter(function (x) { return x.type === typeId; });
       var typeName = ct && ct.label.trim() ? '"' + ct.label.trim() + '"' : 'this type';
       var msg = 'Delete ' + typeName + '?' +
         (users.length ? ' ' + users.length + ' assessment' + (users.length === 1 ? '' : 's') + ' using it will change to Test.' : '');
       if (!confirm(msg)) return;
-      users.forEach(function (a) { a.type = 'test'; });
+      users.forEach(function (x) { x.type = 'test'; });
       c.settings.customTypes = c.settings.customTypes.filter(function (x) { return x.id !== typeId; });
       save();
       renderSettings(cid);
@@ -970,13 +1190,6 @@
   // Assessments and CPT marks can be dragged by their grip (mouse or touch),
   // or moved with the arrow keys while the grip has focus. Order has no effect
   // on any mark; it's only how the list reads.
-
-  function listKey(kind) { return kind === 'cpt' ? 'cpt' : 'assessments'; }
-
-  function renderList(cid, kind) {
-    if (kind === 'cpt') renderCpt(cid);
-    else renderAssessments(cid);
-  }
 
   function entryById(container, id) {
     var els = container.querySelectorAll('.entry');
@@ -1039,9 +1252,9 @@
   /** Scrolls the page while an entry is held near the top or bottom edge. */
   function dragScroll() {
     if (!drag) return;
-    var headerBottom = document.querySelector('.app-header').getBoundingClientRect().bottom;
+    var barBottom = tabsBar.getBoundingClientRect().bottom;
     var edge = 60, speed = 0;
-    if (drag.y < headerBottom + edge) speed = -Math.min(edge, headerBottom + edge - drag.y) / 4;
+    if (drag.y < barBottom + edge) speed = -Math.min(edge, barBottom + edge - drag.y) / 4;
     else if (drag.y > window.innerHeight - edge) speed = Math.min(edge, drag.y - (window.innerHeight - edge)) / 4;
     if (speed) {
       var before = window.scrollY;
@@ -1134,9 +1347,8 @@
   }
 
   function describeCourse(cc) {
-    var bits = [cc.cpt ? 'Term, CPT, final exam, attendance' : 'Term, final exam, attendance'];
-    if (cc.categories) bits.push('K/T/C/A marks');
-    return bits.join(' · ');
+    return (cc.cpt ? 'Term, CPT, final exam and attendance' : 'Term, final exam and attendance') +
+      (cc.categories ? ', with K/T/C/A marks' : '');
   }
 
   function optionCheck(name, label, hint) {
@@ -1222,6 +1434,7 @@
     if (tab) tab.textContent = cc.name;
     if (title) title.textContent = cc.name;
     save();
+    renderMiniBar();
   }
 
   function deleteCourse(cc) {
@@ -1291,12 +1504,6 @@
       var cc = findCustomCourse(btn.closest('[data-cc]').getAttribute('data-cc'));
       if (cc) deleteCourse(cc);
     }
-  });
-
-  // Buttons outside the dialog: "+ Course" in the tab bar, and each course's header link.
-  document.addEventListener('click', function (e) {
-    var btn = e.target.closest('[data-course-action="open"]');
-    if (btn) openCourseDialog();
   });
 
   // --------------------------------------------------------- export/import

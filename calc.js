@@ -1,6 +1,6 @@
 /*
  * Grade calculation logic, kept separate from the page code (app.js).
- * Exposed as window.GradeCalc in the browser (and module.exports in Node).
+ * Exposed as window.GradeCalc.
  *
  * Rules:
  *  - An assessment's percentage is score / outOf * 100.
@@ -11,14 +11,11 @@
  *    are skipped for that category only); the term is the categories combined
  *    using their weights.
  *  - Parts with no marks are left out and the remaining weights are rescaled.
+ *  - A predicted entry can be entered as a percentage instead of score / out of.
  *  - AP boost = min(mark * 1.05, 100).
  *  - Nothing is rounded here; rounding is only for display.
  */
-(function (root, factory) {
-  var api = factory();
-  if (typeof module === 'object' && module.exports) module.exports = api;
-  else root.GradeCalc = api;
-})(typeof self !== 'undefined' ? self : this, function () {
+window.GradeCalc = (function () {
   'use strict';
 
   var BOOST = 1.05;
@@ -75,7 +72,6 @@
     return def;
   }
 
-  var PART_LABELS = { term: 'Term', cpt: 'CPT', final: 'Final exam', attendance: 'Attendance & Participation' };
   var CATEGORY_LABELS = { K: 'Knowledge', T: 'Thinking', C: 'Communication', A: 'Application' };
   var CATEGORY_ORDER = ['K', 'T', 'C', 'A'];
   var TYPE_LABELS = { test: 'Test', quiz: 'Quiz', lab: 'Lab', group: 'Group Assignment' };
@@ -95,6 +91,19 @@
     var s = toNumber(score), o = toNumber(outOf);
     if (s == null || o == null || o <= 0 || s < 0) return null;
     return (s / o) * 100;
+  }
+
+  /** True when a predicted entry was entered as a percentage. */
+  function usesPercent(entry) {
+    return !!entry && !!entry.predicted && !!entry.asPercent;
+  }
+
+  /** A mark ({score, outOf, pct}) as a percentage, or null if it's blank or invalid. */
+  function markPercent(m, asPercent) {
+    if (!m) return null;
+    if (!asPercent) return percent(m.score, m.outOf);
+    var p = toNumber(m.pct);
+    return p != null && p >= 0 ? p : null;
   }
 
   /** Weighted average of [{value, weight}], skipping null values and zero weights. */
@@ -141,10 +150,6 @@
     return w;
   }
 
-  function defaultWeights(courseId) {
-    return effectiveWeights(courseId, {});
-  }
-
   function customTypes(settings) {
     var list = settings && Array.isArray(settings.customTypes) ? settings.customTypes : [];
     return list.filter(function (ct) { return ct && ct.id; });
@@ -180,15 +185,14 @@
     var list = (assessments || []).filter(function (a) { return isIncluded(a, includePredicted); });
     if (!COURSES[courseId].categories) {
       var value = weightedAverage(list.map(function (a) {
-        return { value: percent(a.score, a.outOf), weight: assessmentWeight(a, weights) };
+        return { value: markPercent(a, usesPercent(a)), weight: assessmentWeight(a, weights) };
       }));
       return { value: value, categories: null };
     }
     var categories = {};
     CATEGORY_ORDER.forEach(function (cat) {
       categories[cat] = weightedAverage(list.map(function (a) {
-        var m = a.marks && a.marks[cat];
-        return { value: m ? percent(m.score, m.outOf) : null, weight: assessmentWeight(a, weights) };
+        return { value: markPercent(a.marks && a.marks[cat], usesPercent(a)), weight: assessmentWeight(a, weights) };
       }));
     });
     var term = weightedAverage(CATEGORY_ORDER.map(function (cat) {
@@ -197,24 +201,31 @@
     return { value: term, categories: categories };
   }
 
-  /** CPT mark: total score / total out-of across all entries. */
+  /**
+   * CPT mark: total score / total out of. A percentage entry has no out of,
+   * so it counts as much as an average CPT mark.
+   */
   function cptMark(entries, includePredicted) {
-    var score = 0, outOf = 0, any = false;
+    var score = 0, outOf = 0, count = 0, pcts = [];
     (entries || []).forEach(function (e) {
-      if (!isIncluded(e, includePredicted) || percent(e.score, e.outOf) == null) return;
-      score += toNumber(e.score);
-      outOf += toNumber(e.outOf);
-      any = true;
+      if (!isIncluded(e, includePredicted)) return;
+      if (usesPercent(e)) {
+        var p = markPercent(e, true);
+        if (p != null) pcts.push(p);
+      } else if (percent(e.score, e.outOf) != null) {
+        score += toNumber(e.score);
+        outOf += toNumber(e.outOf);
+        count++;
+      }
     });
-    return any ? (score / outOf) * 100 : null;
+    if (!count && !pcts.length) return null;
+    var each = count ? outOf / count : 1;
+    pcts.forEach(function (p) { score += p / 100 * each; outOf += each; });
+    return (score / outOf) * 100;
   }
 
   function singleMark(entry, includePredicted) {
-    return isIncluded(entry, includePredicted) ? percent(entry.score, entry.outOf) : null;
-  }
-
-  function applyBoost(mark) {
-    return mark == null ? null : Math.min(mark * BOOST, 100);
+    return isIncluded(entry, includePredicted) ? markPercent(entry, usesPercent(entry)) : null;
   }
 
   /**
@@ -224,7 +235,7 @@
    */
   function courseMark(courseId, data, weights, includePredicted) {
     var def = COURSES[courseId];
-    weights = weights || defaultWeights(courseId);
+    weights = weights || effectiveWeights(courseId, {});
     data = data || {};
     var term = termMark(courseId, data.assessments, weights, includePredicted);
     var parts = {};
@@ -244,7 +255,7 @@
       parts: parts,
       categories: term.categories,
       raw: raw,
-      boosted: def.ap ? applyBoost(raw) : null,
+      boosted: def.ap && raw != null ? Math.min(raw * BOOST, 100) : null,
       usedWeight: usedWeight,
       totalWeight: totalWeight
     };
@@ -296,41 +307,27 @@
     return { ok: true, id: blank.id, required: required, atLeast: atLeast, preTarget: preTarget, leftOut: leftOut, status: status };
   }
 
-  /** Display helpers: the only places rounding happens. */
-  function round2(x) {
-    return Math.round((x + (x >= 0 ? EPS : -EPS)) * 100) / 100;
-  }
+  /** Two decimal places, for display. The only place rounding happens. */
   function format2(x) {
-    return x == null ? '—' : round2(x).toFixed(2);
-  }
-  function roundWhole(x) {
-    return x == null ? null : Math.round(x + EPS);
+    if (x == null) return '—';
+    return (Math.round((x + (x >= 0 ? EPS : -EPS)) * 100) / 100).toFixed(2);
   }
 
   return {
-    BOOST: BOOST,
     COURSES: COURSES,
     COURSE_ORDER: COURSE_ORDER,
     customCourse: customCourse,
-    PART_LABELS: PART_LABELS,
     CATEGORY_LABELS: CATEGORY_LABELS,
     CATEGORY_ORDER: CATEGORY_ORDER,
     TYPE_LABELS: TYPE_LABELS,
     toNumber: toNumber,
     percent: percent,
-    weightedAverage: weightedAverage,
+    markPercent: markPercent,
+    usesPercent: usesPercent,
     effectiveWeights: effectiveWeights,
-    defaultWeights: defaultWeights,
     typeList: typeList,
-    assessmentWeight: assessmentWeight,
-    termMark: termMark,
-    cptMark: cptMark,
-    singleMark: singleMark,
-    applyBoost: applyBoost,
     courseMark: courseMark,
     solve: solve,
-    round2: round2,
-    format2: format2,
-    roundWhole: roundWhole
+    format2: format2
   };
-});
+})();
